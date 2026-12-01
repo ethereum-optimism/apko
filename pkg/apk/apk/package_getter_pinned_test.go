@@ -208,6 +208,7 @@ func TestGetPackage_FilePinnedOfflineCache(t *testing.T) {
 	tests := []struct {
 		name    string
 		tamper  bool
+		absent  bool
 		wantErr string
 	}{{
 		name: "offline from cache",
@@ -215,13 +216,21 @@ func TestGetPackage_FilePinnedOfflineCache(t *testing.T) {
 		name:    "offline from tampered cache",
 		tamper:  true,
 		wantErr: "file sha256 mismatch",
+	}, {
+		name:    "offline and absent from the cache",
+		absent:  true,
+		wantErr: `package "pinned" is not in the offline cache as a raw .apk or an expanded entry`,
 	}}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			cacheDir := cacheDir
 			if tt.tamper {
 				target, err := filepath.EvalSymlinks(rawPath)
 				require.NoError(t, err)
 				resign(t, base.file, target)
+			}
+			if tt.absent {
+				cacheDir = t.TempDir()
 			}
 			offline := &countingTransport{}
 			getter := newDefaultPackageGetter(&http.Client{Transport: offline}, &cache{dir: cacheDir, offline: true, shared: NewCache(false)}, auth.DefaultAuthenticators)

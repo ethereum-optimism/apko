@@ -284,15 +284,20 @@ func TestGetPackage_FilePinnedOfflineExpandedOnly(t *testing.T) {
 	base, dataSum, fileSum := pinnedFixture(t)
 
 	tests := []struct {
-		name    string
-		plant   bool
-		wantErr string
+		name     string
+		plant    bool
+		dropData bool
+		wantErr  string
 	}{{
 		name: "expanded entry reproduces the pinned file",
 	}, {
 		name:    "expanded entry with a planted signature section",
 		plant:   true,
 		wantErr: "file sha256 mismatch",
+	}, {
+		name:     "expanded entry with no data section",
+		dropData: true,
+		wantErr:  `package "pinned" is not in the offline cache as a raw .apk or an expanded entry`,
 	}}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -300,6 +305,12 @@ func TestGetPackage_FilePinnedOfflineExpandedOnly(t *testing.T) {
 			cacheDir, entry := expandedOnlyCache(t, base, pkgURL)
 			if tt.plant {
 				plantSignature(t, entry, base.checksum)
+			}
+			if tt.dropData {
+				data, err := filepath.Glob(filepath.Join(entry, "*.dat.tar.gz"))
+				require.NoError(t, err)
+				require.Len(t, data, 1)
+				require.NoError(t, os.Remove(data[0]))
 			}
 
 			pkg := &pinnedTestPackage{testPackage: base, url: pkgURL, dataSHA256: dataSum, fileSHA256: fileSum}
@@ -315,6 +326,48 @@ func TestGetPackage_FilePinnedOfflineExpandedOnly(t *testing.T) {
 			got, err := FileSHA256(exp)
 			require.NoError(t, err)
 			require.Equal(t, fileSum, got)
+		})
+	}
+}
+
+func TestVerifyPinnedDigests_NoDataSection(t *testing.T) {
+	base, dataSum, fileSum := pinnedFixture(t)
+
+	expand := func(t *testing.T) *expandapk.APKExpanded {
+		t.Helper()
+		f, err := os.Open(base.file)
+		require.NoError(t, err)
+		defer f.Close()
+		exp, err := expandapk.ExpandApk(t.Context(), f, t.TempDir())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = exp.Close() })
+		return exp
+	}
+
+	tests := []struct {
+		name    string
+		pkg     *pinnedTestPackage
+		wantErr string
+	}{{
+		name:    "data pin",
+		pkg:     &pinnedTestPackage{testPackage: base, dataSHA256: dataSum},
+		wantErr: `package "pinned" has no data section to verify`,
+	}, {
+		name:    "data and file pins",
+		pkg:     &pinnedTestPackage{testPackage: base, dataSHA256: dataSum, fileSHA256: fileSum},
+		wantErr: `package "pinned" has no data section to verify`,
+	}, {
+		name:    "file pin",
+		pkg:     &pinnedTestPackage{testPackage: base, fileSHA256: fileSum},
+		wantErr: `package "pinned" file sha256 mismatch`,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exp := expand(t)
+			require.NoError(t, VerifyPinnedDigests(tt.pkg, exp))
+
+			exp.PackageFile = ""
+			require.ErrorContains(t, VerifyPinnedDigests(tt.pkg, exp), tt.wantErr)
 		})
 	}
 }
