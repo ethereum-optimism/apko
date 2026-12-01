@@ -16,6 +16,7 @@ package build
 
 import (
 	"maps"
+	"strings"
 	"testing"
 
 	"chainguard.dev/apko/pkg/build/types"
@@ -127,5 +128,36 @@ func TestWithAnnotationsDoesNotMutateCaller(t *testing.T) {
 func TestWithFormatInvalid(t *testing.T) {
 	if _, _, err := NewOptions(WithFormat("squashfs")); err == nil {
 		t.Error("NewOptions(WithFormat(\"squashfs\")) = nil error, want an error")
+	}
+}
+
+func TestWithLocalPackagesRejectsMalformedSpecs(t *testing.T) {
+	digest := "sha256:" + strings.Repeat("ab", 32)
+
+	for _, tc := range []struct {
+		name    string
+		spec    string
+		wantErr string
+	}{
+		{name: "no separator", spec: "hello", wantErr: `invalid local package "hello": expected <name>=sha256:<hex>`},
+		{name: "empty name", spec: "=" + digest, wantErr: "expected <name>=sha256:<hex>"},
+		{name: "empty digest", spec: "hello=", wantErr: `does not start with "sha256:"`},
+		{name: "digest without algorithm", spec: "hello=" + strings.Repeat("ab", 32), wantErr: `does not start with "sha256:"`},
+		{name: "unsupported algorithm", spec: "hello=sha512:" + strings.Repeat("ab", 64), wantErr: `does not start with "sha256:"`},
+		{name: "digest not hex", spec: "hello=sha256:" + strings.Repeat("zz", 32), wantErr: "is not hex encoded"},
+		{name: "digest too short", spec: "hello=sha256:abcd", wantErr: "has 2 bytes, expected 32"},
+		{name: "digest too long", spec: "hello=" + digest + "ab", wantErr: "has 33 bytes, expected 32"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, specs := range [][]string{{tc.spec}, {"valid=" + digest, tc.spec}} {
+				_, _, err := NewOptions(WithLocalPackages(specs))
+				if err == nil {
+					t.Fatalf("NewOptions(WithLocalPackages(%q)) = nil error, want an error containing %q", specs, tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), "invalid local package") || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("NewOptions(WithLocalPackages(%q)) = %v, want an error containing %q", specs, err, tc.wantErr)
+				}
+			}
+		})
 	}
 }
