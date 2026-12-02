@@ -1,8 +1,9 @@
 package cli
 
 type publishOpt struct {
-	local bool
-	tags  []string
+	local      bool
+	tags       []string
+	attachSBOM bool
 }
 
 // PublishOption is an option for publishing
@@ -20,6 +21,14 @@ func WithLocal(local bool) PublishOption {
 func WithTags(tags ...string) PublishOption {
 	return func(p *publishOpt) error {
 		p.tags = tags
+		return nil
+	}
+}
+
+// WithAttachSBOM sets whether to attach SBOMs to the published images.
+func WithAttachSBOM(attach bool) PublishOption {
+	return func(p *publishOpt) error {
+		p.attachSBOM = attach
 		return nil
 	}
 }

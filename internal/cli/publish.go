@@ -16,10 +16,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -59,6 +62,7 @@ func publish() *cobra.Command {
 	var requireStrongChecksums bool
 	var ignoreSignatures bool
 	var format string
+	var attachSBOM bool
 
 	cmd := &cobra.Command{
 		Use:   "publish <config.yaml> <tag...>",
@@ -71,6 +75,12 @@ in a keychain.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) < 2 {
 				return fmt.Errorf("requires at least 2 arg(s), 1 config file and at least 1 tag for the image")
+			}
+
+			if attachSBOM {
+				if err := validateAttachSBOM(writeSBOM, sbomFormats, local); err != nil {
+					return err
+				}
 			}
 
 			var sbomGenerators []generator.Generator
@@ -133,6 +143,7 @@ in a keychain.`,
 					// these are extra here just for publish; everything before is the same for BuildCmd as PublishCmd
 					WithLocal(local),
 					WithTags(args[1:]...),
+					WithAttachSBOM(attachSBOM),
 				},
 			); err != nil {
 				return err
@@ -163,6 +174,7 @@ in a keychain.`,
 	// these are extra here just for publish; everything before is the same for BuildCmd as PublishCmd
 	cmd.Flags().BoolVar(&local, "local", false, "publish image just to local Docker daemon")
 	cmd.Flags().StringVar(&imageRefs, "image-refs", "", "path to file where a list of the published image references will be written")
+	cmd.Flags().BoolVar(&attachSBOM, "attach-sbom", false, "push the SPDX SBOM of each architecture to the registry as an OCI referrer of that architecture's image (requires the spdx SBOM format)")
 
 	return cmd
 }
@@ -176,6 +188,16 @@ func PublishCmd(ctx context.Context, outputRefs string, archs []types.Architectu
 	for _, opt := range publishOpts {
 		if err := opt(&opts); err != nil {
 			return err
+		}
+	}
+
+	if opts.attachSBOM && opts.local {
+		return errAttachSBOMLocal
+	}
+
+	if sbomPath != "" {
+		if err := os.MkdirAll(sbomPath, 0o755); err != nil {
+			return fmt.Errorf("creating sbom path: %w", err)
 		}
 	}
 
@@ -195,7 +217,21 @@ func PublishCmd(ctx context.Context, outputRefs string, archs []types.Architectu
 		local           = opts.local
 		tags            = opts.tags
 		builtReferences = make([]string, 0)
+		sbomReferrers   []oci.SBOMReferrer
+		sbomRepos       []name.Repository
+		attachedSBOMs   = make([]oci.SBOMReferrer, 0)
 	)
+
+	if opts.attachSBOM {
+		sbomReferrers, err = oci.BuildSBOMReferrers(idx, sboms)
+		if err != nil {
+			return fmt.Errorf("building sbom referrers: %w", err)
+		}
+		sbomRepos, err = tagRepositories(tags)
+		if err != nil {
+			return err
+		}
+	}
 
 	if local {
 		// TODO: We shouldn't even need to build the index if we're loading a single image.
@@ -222,6 +258,21 @@ func PublishCmd(ctx context.Context, outputRefs string, archs []types.Architectu
 		builtReferences = append(builtReferences, ref.String())
 	}
 
+	if opts.attachSBOM {
+		for _, repo := range sbomRepos {
+			if repo.String() != ref.Context().String() {
+				if _, err := oci.PublishImagesFromIndex(ctx, idx, repo, ropt...); err != nil {
+					return fmt.Errorf("publishing images from index: %w", err)
+				}
+			}
+			attached, err := oci.PublishSBOMReferrers(ctx, repo, sbomReferrers, ropt...)
+			if err != nil {
+				return fmt.Errorf("attaching sboms: %w", err)
+			}
+			attachedSBOMs = append(attachedSBOMs, attached...)
+		}
+	}
+
 	// publish the index
 	finalDigest, err := oci.PublishIndex(ctx, idx, tags, ropt...)
 	if err != nil {
@@ -246,12 +297,64 @@ func PublishCmd(ctx context.Context, outputRefs string, archs []types.Architectu
 				return fmt.Errorf("moving sbom: %w", err)
 			}
 		}
+		if opts.attachSBOM {
+			if err := writeSBOMReferrers(filepath.Join(sbomPath, sbomReferrersFile), attachedSBOMs); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Write the image digest to STDOUT in order to enable command
 	// composition e.g. kn service create --image=$(apko publish ...)
 	fmt.Println(finalDigest)
 
+	return nil
+}
+
+const sbomReferrersFile = "sbom-referrers.json"
+
+var errAttachSBOMLocal = errors.New("--attach-sbom cannot be used with --local")
+
+func validateAttachSBOM(writeSBOM bool, sbomFormats []string, local bool) error {
+	if local {
+		return errAttachSBOMLocal
+	}
+	if !writeSBOM {
+		return errors.New("--attach-sbom requires SBOM generation, but --sbom=false was set")
+	}
+	if !slices.Contains(sbomFormats, "spdx") {
+		return fmt.Errorf("--attach-sbom requires the spdx SBOM format, but --sbom-formats is %q", strings.Join(sbomFormats, ","))
+	}
+	return nil
+}
+
+func tagRepositories(tags []string) ([]name.Repository, error) {
+	var repos []name.Repository
+	seen := map[string]struct{}{}
+	for _, tag := range tags {
+		ref, err := name.ParseReference(tag)
+		if err != nil {
+			return nil, fmt.Errorf("parsing %q as tag: %w", tag, err)
+		}
+		repo := ref.Context()
+		if _, ok := seen[repo.String()]; ok {
+			continue
+		}
+		seen[repo.String()] = struct{}{}
+		repos = append(repos, repo)
+	}
+	return repos, nil
+}
+
+func writeSBOMReferrers(path string, referrers []oci.SBOMReferrer) error {
+	b, err := json.MarshalIndent(referrers, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshaling sbom referrers: %w", err)
+	}
+	//nolint:gosec // Make sbom referrers file readable by non-root
+	if err := os.WriteFile(path, append(b, '\n'), 0o666); err != nil {
+		return fmt.Errorf("writing sbom referrers: %w", err)
+	}
 	return nil
 }
 
